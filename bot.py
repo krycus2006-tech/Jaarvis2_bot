@@ -38,24 +38,45 @@ logging.basicConfig(level=logging.INFO)
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 
-def load_personas() -> dict[int, str]:
+def default_user_state() -> dict:
+    return {"persona": "kris", "voice": True}
+
+
+def load_user_states() -> dict[int, dict]:
     if not STATE_FILE.exists():
         return {}
     try:
         raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        return {int(k): str(v) for k, v in raw.items() if str(v) in PERSONAS}
+        states: dict[int, dict] = {}
+        for k, v in raw.items():
+            uid = int(k)
+            # Obsługa starszego formatu, gdzie pod kluczem był sam string ("kris" / "jenny")
+            if isinstance(v, str):
+                persona = v if v in PERSONAS else "kris"
+                states[uid] = {"persona": persona, "voice": True}
+            elif isinstance(v, dict):
+                persona = v.get("persona") if v.get("persona") in PERSONAS else "kris"
+                voice = bool(v.get("voice", True))
+                states[uid] = {"persona": persona, "voice": voice}
+        return states
     except Exception:
         return {}
 
 
-def save_personas(data: dict[int, str]) -> None:
+def save_user_states(data: dict[int, dict]) -> None:
     STATE_FILE.write_text(
         json.dumps({str(k): v for k, v in data.items()}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
 
-user_personas: dict[int, str] = load_personas()
+user_states: dict[int, dict] = load_user_states()
+
+
+def get_state(uid: int) -> dict:
+    if uid not in user_states:
+        user_states[uid] = default_user_state()
+    return user_states[uid]
 
 
 def is_authorized(update: Update) -> bool:
@@ -73,10 +94,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return
     uid = update.effective_user.id
-    persona = user_personas.get(uid, "kris")
+    state = get_state(uid)
+    voice_label = "ON" if state["voice"] else "OFF"
     await update.message.reply_text(
-        f"Gotowe. Aktywna osoba: {persona.upper()}.\n"
-        "Komendy: /persona kris | /persona jenny | /status"
+        f"Gotowe. Aktywna osoba: {state['persona'].upper()} | Głos: {voice_label}.\n"
+        "Komendy: /persona kris | /persona jenny | /voice [on|off] | /status"
     )
 
 
@@ -88,23 +110,52 @@ async def set_persona(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     persona = context.args[0].lower()
     uid = update.effective_user.id
-    user_personas[uid] = persona
-    save_personas(user_personas)
+    state = get_state(uid)
+    state["persona"] = persona
+    save_user_states(user_states)
     await update.message.reply_text(f"Przełączono na: {persona.upper()}.")
+
+
+async def toggle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    uid = update.effective_user.id
+    state = get_state(uid)
+
+    if not context.args:
+        state["voice"] = not state["voice"]
+    else:
+        arg = context.args[0].lower()
+        if arg in ("on", "wl", "włącz", "1", "true"):
+            state["voice"] = True
+        elif arg in ("off", "wyl", "wyłącz", "0", "false"):
+            state["voice"] = False
+        else:
+            await update.message.reply_text("Użycie: /voice [on|off]")
+            return
+
+    save_user_states(user_states)
+    voice_label = "WŁĄCZONY (ON)" if state["voice"] else "WYŁĄCZONY (OFF)"
+    await update.message.reply_text(f"Głos: {voice_label}.")
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return
     uid = update.effective_user.id
-    await update.message.reply_text(f"ID: {uid} | Osoba: {user_personas.get(uid, 'kris')}")
+    state = get_state(uid)
+    voice_label = "ON" if state["voice"] else "OFF"
+    await update.message.reply_text(
+        f"ID: {uid} | Osoba: {state['persona']} | Głos: {voice_label}"
+    )
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update) or not update.message or not update.message.text:
         return
     uid = update.effective_user.id
-    persona = user_personas.get(uid, "kris")
+    state = get_state(uid)
+    persona = state["persona"]
     cfg = PERSONAS[persona]
     prompt_text = update.message.text
 
@@ -126,6 +177,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     await update.message.reply_text(f"[{persona.upper()}] {reply}")
 
+    if not state["voice"]:
+        return
+
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
@@ -145,6 +199,7 @@ def main() -> None:
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("persona", set_persona))
+    app.add_handler(CommandHandler("voice", toggle_voice))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.run_polling()
