@@ -6,6 +6,7 @@ from pathlib import Path
 import edge_tts
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -16,6 +17,7 @@ ALLOWED_USER_ID = int(os.environ["ALLOWED_USER_ID"])
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 STATE_FILE = Path("persona_state.json")
+MAX_HISTORY_MESSAGES = 16  # 8 par (użytkownik + asystent) na osobę
 
 PERSONAS = {
     "kris": {
@@ -50,7 +52,6 @@ def load_user_states() -> dict[int, dict]:
         states: dict[int, dict] = {}
         for k, v in raw.items():
             uid = int(k)
-            # Obsługa starszego formatu, gdzie pod kluczem był sam string ("kris" / "jenny")
             if isinstance(v, str):
                 persona = v if v in PERSONAS else "kris"
                 states[uid] = {"persona": persona, "voice": True}
@@ -71,12 +72,19 @@ def save_user_states(data: dict[int, dict]) -> None:
 
 
 user_states: dict[int, dict] = load_user_states()
+# Struktura: chat_history[uid][persona] = [{"role": "user"|"model", "text": "..."}]
+chat_history: dict[int, dict[str, list[dict[str, str]]]] = {}
 
 
 def get_state(uid: int) -> dict:
     if uid not in user_states:
         user_states[uid] = default_user_state()
     return user_states[uid]
+
+
+def get_history(uid: int, persona: str) -> list[dict[str, str]]:
+    user_hist = chat_history.setdefault(uid, {})
+    return user_hist.setdefault(persona, [])
 
 
 def is_authorized(update: Update) -> bool:
@@ -98,7 +106,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     voice_label = "ON" if state["voice"] else "OFF"
     await update.message.reply_text(
         f"Gotowe. Aktywna osoba: {state['persona'].upper()} | Głos: {voice_label}.\n"
-        "Komendy: /persona kris | /persona jenny | /voice [on|off] | /status"
+        "Komendy: /persona kris | /persona jenny | /voice [on|off] | /reset | /status"
     )
 
 
@@ -139,14 +147,26 @@ async def toggle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(f"Głos: {voice_label}.")
 
 
+async def reset_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    uid = update.effective_user.id
+    state = get_state(uid)
+    persona = state["persona"]
+    chat_history.setdefault(uid, {})[persona] = []
+    await update.message.reply_text(f"Wyczyszczono pamięć rozmowy dla: {persona.upper()}.")
+
+
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return
     uid = update.effective_user.id
     state = get_state(uid)
+    persona = state["persona"]
     voice_label = "ON" if state["voice"] else "OFF"
+    hist_count = len(get_history(uid, persona))
     await update.message.reply_text(
-        f"ID: {uid} | Osoba: {state['persona']} | Głos: {voice_label}"
+        f"ID: {uid} | Osoba: {persona} | Głos: {voice_label} | Wiadomości w pamięci: {hist_count}"
     )
 
 
@@ -163,17 +183,37 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text(f"[{persona.upper()}] Brak GEMINI_API_KEY.")
         return
 
+    history = get_history(uid, persona)
+    contents = [
+        types.Content(
+            role=item["role"],
+            parts=[types.Part.from_text(text=item["text"])],
+        )
+        for item in history
+    ]
+    contents.append(
+        types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=prompt_text)],
+        )
+    )
+
     try:
         response = gemini_client.models.generate_content(
             model="gemini-3.5-flash-lite",
-            contents=prompt_text,
-            config={"system_instruction": cfg["prompt"]},
+            contents=contents,
+            config=types.GenerateContentConfig(system_instruction=cfg["prompt"]),
         )
         reply = (response.text or "").strip() or "Nie udało się wygenerować odpowiedzi."
     except Exception as exc:
         logging.exception("Błąd Gemini API")
         await update.message.reply_text(f"[{persona.upper()}] Błąd modelu AI: {exc}")
         return
+
+    history.append({"role": "user", "text": prompt_text})
+    history.append({"role": "model", "text": reply})
+    if len(history) > MAX_HISTORY_MESSAGES:
+        del history[:-MAX_HISTORY_MESSAGES]
 
     await update.message.reply_text(f"[{persona.upper()}] {reply}")
 
@@ -200,6 +240,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("persona", set_persona))
     app.add_handler(CommandHandler("voice", toggle_voice))
+    app.add_handler(CommandHandler("reset", reset_history))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.run_polling()
